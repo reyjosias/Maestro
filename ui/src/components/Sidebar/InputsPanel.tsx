@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect } from 'react'
-import { X, Upload, Plus, Music, Film, Mic, Sparkles, Layers3, Volume2 } from 'lucide-react'
+import { X, Upload, Plus, Music, Film, Mic, Sparkles, Layers3, Volume2, Camera } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
 import * as api from '../../api/client'
 
@@ -125,6 +125,8 @@ export function InputsPanel() {
   const supportsIngredients = params.model_type?.startsWith('ltx2_22B') ?? false
   const ingredientsEnabled = !!params.ingredients_mode || ingredientsRefs.length > 0
   const ingredientsAudioEnabled = ingredientsEnabled && !!params.ingredients_audio
+  const supportsMulticamera = params.model_type?.startsWith('ltx2_22B') ?? false
+  const multicameraEnabled = supportsMulticamera && !!params.multicamera_mode
 
   // ── Inject capability + window layout ──────────────────────────────
   const supportsInject = useMemo(() => {
@@ -656,6 +658,16 @@ export function InputsPanel() {
         ) : (
           <AddTile label="Ingredients" icon={<Layers3 size={18} />} onClick={() => { setParam('ingredients_mode', true); setSelected('ingredients') }} />
         ))}
+
+        {supportsMulticamera && (multicameraEnabled ? (
+          <Tile role="Multicamera" filledIcon={<Camera size={20} />} filledLabel="Same scene"
+            imgSrc={null} selected={selected === 'multicamera'}
+            onClear={() => { setParam('multicamera_mode', undefined); if (selected === 'multicamera') setSelected(null) }}
+            onSelect={() => setSelected(selected === 'multicamera' ? null : 'multicamera')} />
+        ) : (
+          <AddTile label="Multicamera" icon={<Camera size={18} />}
+            onClick={() => { setParam('multicamera_mode', true); setSelected('multicamera') }} />
+        ))}
       </div>
 
       {/* Option strip — Frame: position picker (routes start / end / inject
@@ -773,6 +785,13 @@ export function InputsPanel() {
             Generates dialogue, speech, ambience, and sound effects from the Ingredients action prompt.
           </p>
           <p className="text-[9px] text-text-muted">Write spoken words in quotes and describe the sounds explicitly.</p>
+        </Strip>
+      )}
+
+      {selected === 'multicamera' && multicameraEnabled && (
+        <Strip>
+          <p className="text-[10px] text-text-secondary">Uses wide, medium, and close cameras while keeping the same characters, location, wardrobe, and continuous action.</p>
+          <p className="text-[9px] text-text-muted">You can also activate it by writing “multicamera” or “multicámara” in the prompt.</p>
         </Strip>
       )}
 

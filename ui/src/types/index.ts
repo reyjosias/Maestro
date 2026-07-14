@@ -63,6 +63,7 @@ export interface GenerateParams {
   ingredients_audio?: boolean
   ingredients_refs?: string[]
   ingredients_description?: string
+  multicamera_mode?: boolean
   image_refs?: string[]
   frames_positions?: string
   injection_strength?: number
