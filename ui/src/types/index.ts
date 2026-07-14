@@ -59,6 +59,10 @@ export interface GenerateParams {
   audio_guide?: string
   audio_scale?: number
   video_guide?: string
+  ingredients_mode?: boolean
+  ingredients_audio?: boolean
+  ingredients_refs?: string[]
+  ingredients_description?: string
   image_refs?: string[]
   frames_positions?: string
   injection_strength?: number

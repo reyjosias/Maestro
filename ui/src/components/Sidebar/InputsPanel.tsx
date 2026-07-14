@@ -1,5 +1,5 @@
 import { useState, useMemo, useEffect } from 'react'
-import { X, Upload, Plus, Music, Film, Mic } from 'lucide-react'
+import { X, Upload, Plus, Music, Film, Mic, Sparkles, Layers3, Volume2 } from 'lucide-react'
 import { useStore } from '../../stores/useStore'
 import * as api from '../../api/client'
 
@@ -119,6 +119,12 @@ export function InputsPanel() {
   const [dragOverIndex, setDragOverIndex] = useState<number | null>(null)
   const [frameDragKey, setFrameDragKey] = useState<string | null>(null)
   const [frameDragOverKey, setFrameDragOverKey] = useState<string | null>(null)
+  const [ingredientsInputMode, setIngredientsInputMode] = useState<'sheet' | 'subjects'>('sheet')
+  const [ingredientsDescribing, setIngredientsDescribing] = useState(false)
+  const ingredientsRefs = (params.ingredients_refs as string[] | undefined) || []
+  const supportsIngredients = params.model_type?.startsWith('ltx2_22B') ?? false
+  const ingredientsEnabled = !!params.ingredients_mode || ingredientsRefs.length > 0
+  const ingredientsAudioEnabled = ingredientsEnabled && !!params.ingredients_audio
 
   // ── Inject capability + window layout ──────────────────────────────
   const supportsInject = useMemo(() => {
@@ -236,6 +242,63 @@ export function InputsPanel() {
     input.click()
   }
   const pickImage = (onFile: (f: File) => void) => pickFile('image/*', onFile)
+
+  const addIngredient = async (file: File, replace = false) => {
+    if (!file.type.startsWith('image/')) return
+    try {
+      const result = await api.uploadImage(file)
+      setParam('ingredients_refs', replace ? [result.path] : [...ingredientsRefs, result.path])
+      setParam('ingredients_mode', true)
+    } catch (e) {
+      console.error('Ingredients reference upload failed:', e)
+    }
+  }
+  const addIngredients = async (files: File[], replace = false) => {
+    const images = files.filter(file => file.type.startsWith('image/'))
+    if (!images.length) return
+    try {
+      const uploaded = await Promise.all(images.map(file => api.uploadImage(file)))
+      setParam('ingredients_refs', replace ? uploaded.map(r => r.path) : [...ingredientsRefs, ...uploaded.map(r => r.path)])
+      setParam('ingredients_mode', true)
+    } catch (e) {
+      console.error('Ingredients references upload failed:', e)
+    }
+  }
+  const pickIngredients = () => {
+    const input = document.createElement('input')
+    input.type = 'file'; input.accept = 'image/*'; input.multiple = true
+    input.onchange = () => void addIngredients(Array.from(input.files || []))
+    input.click()
+  }
+  const pickReferenceSheet = () => pickImage(file => void addIngredient(file, true))
+  const removeIngredient = (index: number) => {
+    const next = ingredientsRefs.filter((_, i) => i !== index)
+    setParam('ingredients_refs', next.length ? next : undefined)
+    if (!next.length) setParam('ingredients_mode', false)
+  }
+  const clearIngredients = () => {
+    setParam('ingredients_refs', undefined)
+    setParam('ingredients_mode', false)
+    setParam('ingredients_audio', undefined)
+    setParam('ingredients_description', undefined)
+  }
+  const autoDescribeIngredients = async () => {
+    if (!ingredientsRefs.length) return
+    setIngredientsDescribing(true)
+    try {
+      const descriptions: string[] = []
+      for (const path of ingredientsRefs) {
+        const result = await api.describeImage(path,
+          'Describe only the visible character, clothing, face, props, and location details for an LTX Ingredients reference sheet. Be concise, concrete, and visual. Do not describe an action. Return one compact phrase.')
+        if (result.description?.trim()) descriptions.push(result.description.trim())
+      }
+      setParam('ingredients_description', descriptions.join('; '))
+    } catch (e) {
+      console.error('Ingredients auto-description failed:', e)
+    } finally {
+      setIngredientsDescribing(false)
+    }
+  }
 
   // ── Inject handlers ────────────────────────────────────────────────
   const syncFrameParams = (frames: InjectedFrame[]) => {
@@ -529,6 +592,18 @@ export function InputsPanel() {
           <AddTile label="Soundtrack" icon={<Music size={18} />} onClick={() => pickFile('.wav,.mp3,.flac,.ogg,.m4a,.mp4,.mov,.mkv,.webm', handleAddSoundtrack)} onDropFile={handleAddSoundtrack} />
         )}
 
+        {/* Ingredients text-to-audio. Unlike Soundtrack, this asks LTX to
+            synthesize dialogue and sounds directly from the action prompt. */}
+        {ingredientsEnabled && (ingredientsAudioEnabled ? (
+          <Tile role="Audio" filledIcon={<Volume2 size={20} />} filledLabel="From prompt"
+            imgSrc={null} selected={selected === 'ingredients-audio'}
+            onClear={() => { setParam('ingredients_audio', undefined); if (selected === 'ingredients-audio') setSelected(null) }}
+            onSelect={() => setSelected(selected === 'ingredients-audio' ? null : 'ingredients-audio')} />
+        ) : (
+          <AddTile label="Audio" icon={<Volume2 size={18} />}
+            onClick={() => { setParam('ingredients_audio', true); setSelected('ingredients-audio') }} />
+        ))}
+
         {/* Control video */}
         {hasControlVid ? (
           <Tile role="Control video" filledIcon={<Film size={20} />} filledLabel={controlVidName ?? undefined}
@@ -573,6 +648,14 @@ export function InputsPanel() {
           </div>
         ))}
         {supportsRefs && <AddTile label="Reference" icon={<Plus size={18} />} onClick={pickReferences} onDropFile={addImageRef} dropAccept="image" />}
+
+        {supportsIngredients && (ingredientsEnabled ? (
+          <Tile role="Ingredients" filledIcon={<Layers3 size={20} />} filledLabel={`${ingredientsRefs.length} image${ingredientsRefs.length === 1 ? '' : 's'}`}
+            imgSrc={null} selected={selected === 'ingredients'} onClear={clearIngredients}
+            onSelect={() => setSelected(selected === 'ingredients' ? null : 'ingredients')} />
+        ) : (
+          <AddTile label="Ingredients" icon={<Layers3 size={18} />} onClick={() => { setParam('ingredients_mode', true); setSelected('ingredients') }} />
+        ))}
       </div>
 
       {/* Option strip — Frame: position picker (routes start / end / inject
@@ -682,6 +765,72 @@ export function InputsPanel() {
             </label>
           )}
         </Strip>
+      )}
+
+      {selected === 'ingredients-audio' && ingredientsAudioEnabled && (
+        <Strip>
+          <p className="text-[10px] text-text-secondary">
+            Generates dialogue, speech, ambience, and sound effects from the Ingredients action prompt.
+          </p>
+          <p className="text-[9px] text-text-muted">Write spoken words in quotes and describe the sounds explicitly.</p>
+        </Strip>
+      )}
+
+      {selected === 'ingredients' && supportsIngredients && (
+        <div className="mt-3 rounded-xl border border-border bg-bg-tertiary/35 p-3 space-y-3">
+          <div className="flex bg-bg-tertiary rounded-lg p-0.5 border border-border">
+            <button onClick={() => setIngredientsInputMode('sheet')}
+              className={`flex-1 text-[10px] py-1.5 rounded-md ${ingredientsInputMode === 'sheet' ? 'bg-bg-active text-text-primary' : 'text-text-secondary hover:text-text-primary'}`}>Reference sheet</button>
+            <button onClick={() => setIngredientsInputMode('subjects')}
+              className={`flex-1 text-[10px] py-1.5 rounded-md ${ingredientsInputMode === 'subjects' ? 'bg-bg-active text-text-primary' : 'text-text-secondary hover:text-text-primary'}`}>Build from subject images</button>
+          </div>
+
+          <div>
+            <label className="text-[10px] text-text-secondary block mb-1.5">Reference sheet (composite of characters / props / location)</label>
+            {ingredientsRefs.length > 0 ? (
+              <div className="grid grid-cols-2 gap-1 rounded-lg overflow-hidden bg-black p-1 min-h-[150px]">
+                {ingredientsRefs.map((path, i) => (
+                  <div key={`${path}-${i}`} className="relative min-h-[72px] bg-black flex items-center justify-center">
+                    <img src={`/api/v1/uploads/${basename(path)}`} alt={`Reference ${i + 1}`} className="max-w-full max-h-36 object-contain" />
+                    <button onClick={() => removeIngredient(i)} className="absolute top-1 right-1 rounded-full bg-black/60 text-white p-0.5 hover:bg-black/80"><X size={12} /></button>
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <button onClick={ingredientsInputMode === 'sheet' ? pickReferenceSheet : pickIngredients}
+                onDrop={e => { e.preventDefault(); const files = Array.from(e.dataTransfer.files); void addIngredients(ingredientsInputMode === 'sheet' ? files.slice(0, 1) : files, ingredientsInputMode === 'sheet') }}
+                onDragOver={e => e.preventDefault()}
+                className="w-full h-36 rounded-lg border border-dashed border-border hover:border-accent-blue flex flex-col items-center justify-center text-text-muted hover:text-text-primary">
+                <Upload size={22} /><span className="text-[11px] mt-2">Drop Image Here</span><span className="text-[9px] my-1">- or -</span><span className="text-[10px]">Click to Upload</span>
+              </button>
+            )}
+            {ingredientsRefs.length > 0 && (
+              <button onClick={ingredientsInputMode === 'sheet' ? pickReferenceSheet : pickIngredients}
+                className="mt-1.5 w-full text-[10px] py-1.5 rounded-md border border-border text-text-secondary hover:text-text-primary hover:border-accent-blue">
+                {ingredientsInputMode === 'sheet' ? 'Replace reference sheet' : '+ Add subject images'}
+              </button>
+            )}
+          </div>
+
+          <div>
+            <label className="text-[10px] text-text-secondary block mb-1">Reference sheet description</label>
+            <textarea rows={3} value={params.ingredients_description || ''} onChange={e => setParam('ingredients_description', e.target.value)}
+              placeholder="a young woman with red hair in a green jacket (face close-up + turnaround); a brass pocket watch; a cobblestone alley at night"
+              className="w-full resize-none rounded-md border border-border bg-bg-secondary px-2 py-1.5 text-[10px] text-text-primary placeholder:text-text-muted focus:outline-none focus:border-accent-blue" />
+            <button disabled={!ingredientsRefs.length || ingredientsDescribing} onClick={() => void autoDescribeIngredients()}
+              className="mt-1 flex items-center gap-1.5 text-[10px] text-accent-blue disabled:opacity-40 hover:text-text-primary">
+              <Sparkles size={12} />{ingredientsDescribing ? 'Describing…' : 'Auto-describe sheet'}
+            </button>
+          </div>
+
+          <div>
+            <label className="text-[10px] text-text-secondary block mb-1">Generated video — action / shot, plus any speech & sounds</label>
+            <textarea rows={4} value={params.prompt || ''} onChange={e => setParam('prompt', e.target.value)}
+              placeholder="the woman walks down the alley, checks the pocket watch and whispers 'almost time'; footsteps on cobblestone, distant city hum"
+              className="w-full resize-none rounded-md border border-border bg-bg-secondary px-2 py-1.5 text-[10px] text-text-primary placeholder:text-text-muted focus:outline-none focus:border-accent-blue" />
+          </div>
+          <p className="text-[9px] text-text-muted">Seed and Randomize seed use Maestro's existing generation controls. Ingredients IC-LoRA is enabled automatically at 1.4.</p>
+        </div>
       )}
     </div>
   )

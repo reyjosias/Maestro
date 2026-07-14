@@ -112,6 +112,18 @@ export async function submitGeneration(params: Record<string, unknown>): Promise
   return res.json()
 }
 
+export async function describeImage(imagePath: string, prompt?: string): Promise<{ description: string }> {
+  const res = await fetch(`${BASE}/api/v1/llm/describe-image`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ image_path: imagePath, prompt, max_new_tokens: 220 }),
+  })
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({ detail: 'Image description failed' }))
+    throw new Error(err.detail || 'Image description failed')
+  }
+  return res.json()
+}
+
 export async function fetchJobStatus(jobId: string): Promise<ApiJobStatus> {
   const res = await fetch(`${BASE}/api/v1/status/${encodeURIComponent(jobId)}`)
   if (!res.ok) throw new Error('Failed to fetch job status')
