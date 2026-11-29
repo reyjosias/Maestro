@@ -6810,6 +6810,8 @@ async def extract_frames_endpoint(request: Request):
 # describes it as the more-trained checkpoint.
 EDIT_ANYTHING_LORA_HF_URL = "https://huggingface.co/Alissonerdx/LTX-LoRAs"
 EDIT_ANYTHING_LORA_FILENAME = "ltx23_edit_anything_global_rank128_v1_9000steps_adamw.safetensors"
+INGREDIENTS_LORA_FILENAME = "ltx-2.3-22b-ic-lora-ingredients-0.9.safetensors"
+MULTICAMERA_LORA_FILENAME = "LTX2.3-IC-LORA-Dual-Character.safetensors"
 
 
 # ── Managed auto-download LoRAs ──────────────────────────────────────────
@@ -6828,7 +6830,149 @@ _MANAGED_LORAS = {
         "repo_id": "Alissonerdx/LTX-LoRAs",
         "label": "Edit Anything",
     },
+    INGREDIENTS_LORA_FILENAME: {
+        # Public byte-identical mirror (the upstream Lightricks repo is gated).
+        "repo_id": "Comfy-Org/ltx-2.3",
+        "remote_path": "split_files/loras/ltx-2.3-22b-ic-lora-ingredients-0.9.safetensors",
+        "label": "LTX-2.3 Ingredients",
+    },
+    MULTICAMERA_LORA_FILENAME: {
+        "repo_id": "SyFeee/LTX2.3-Dual-Character-en",
+        "label": "LTX-2.3 Same-Scene Multicamera",
+    },
 }
+
+
+def _prepare_multicamera_generation(params: dict) -> None:
+    """Enable same-scene camera cuts without turning the prompt into new locations."""
+    prompt = str(params.get("prompt", "") or "").strip()
+    requested = bool(params.pop("multicamera_mode", False))
+    keyword = re.search(r"\bmulti[ -]?c(?:a|á)m(?:a|á)r(?:a|as)\b", prompt, re.IGNORECASE)
+    if not requested and not keyword:
+        return
+    if not str(params.get("model_type", "")).startswith("ltx2_22B"):
+        raise RuntimeError("Multicamera requires an LTX-2.3 22B video model")
+
+    # The UI toggle is optional: writing multicamera/multicámara in the prompt
+    # activates the exact same route. Remove only the command word itself.
+    action = re.sub(r"\bmulti[ -]?c(?:a|á)m(?:a|á)r(?:a|as)\b[:,; -]*", "", prompt, flags=re.IGNORECASE).strip()
+    ingredients_prefix = ""
+    generated_marker = re.search(r"\bGenerated video:\s*", action, re.IGNORECASE)
+    if generated_marker:
+        ingredients_prefix = action[:generated_marker.end()]
+        action = action[generated_marker.end():].strip()
+
+    frame_count = max(17, int(params.get("video_length", 121) or 121))
+    fps = float(params.get("force_fps", 24) or 24)
+    duration = max(1.0, frame_count / max(1.0, fps))
+    if duration < 4.0:
+        first = max(1.0, duration * 0.45)
+        second = max(1.0, duration - first)
+        camera_plan = (
+            f"Shot 1 (Wide Shot, {first:.1f}s): establish the complete location, all characters, and their full-body poses as the action begins. "
+            f"Shot 2 (Medium Close-up, {second:.1f}s): cut to a different camera position in the exact same location; the same uninterrupted action continues with identical characters, wardrobe, lighting, and props."
+        )
+    else:
+        part = duration / 3.0
+        camera_plan = (
+            f"Shot 1 (Wide Shot, {part:.1f}s): establish the complete location, all characters, and their full-body poses as the action begins. "
+            f"Shot 2 (Medium Shot, {part:.1f}s): cut to a different camera angle in the exact same location; the same action continues with identical characters, wardrobe, lighting, and props. "
+            f"Shot 3 (Close-up, {duration - 2 * part:.1f}s): cut closer for expression or a key detail while preserving the same continuous moment and environment."
+        )
+    continuity = (
+        "SAME-SCENE MULTICAMERA: one location, one continuous moment, no time jump, no new setting. "
+        f"{camera_plan} Action and audio: {action}"
+    )
+    params["prompt"] = f"{ingredients_prefix}{continuity}" if ingredients_prefix else continuity
+
+    activated = list(params.get("activated_loras") or [])
+    multipliers = str(params.get("loras_multipliers") or "").split()
+    multipliers += ["1.0"] * max(0, len(activated) - len(multipliers))
+    if MULTICAMERA_LORA_FILENAME not in activated:
+        activated.append(MULTICAMERA_LORA_FILENAME)
+        # The author recommends 0.3-0.5 when stacked with another LoRA.
+        multipliers.append("0.45" if params.get("ingredients_mode") or params.get("ingredients_refs") else "0.8")
+    params["activated_loras"] = activated
+    params["loras_multipliers"] = " ".join(multipliers)
+    print(f"[Multicamera] Same-scene camera plan enabled ({duration:.1f}s)")
+
+
+def _prepare_ingredients_generation(params: dict) -> None:
+    """Turn subject images into the static control video expected by Ingredients IC-LoRA."""
+    refs = params.pop("ingredients_refs", None) or []
+    enabled = bool(params.pop("ingredients_mode", False) or refs)
+    generate_audio = bool(params.pop("ingredients_audio", False))
+    description = str(params.pop("ingredients_description", "") or "").strip()
+    if not enabled:
+        return
+    if not str(params.get("model_type", "")).startswith("ltx2_22B"):
+        raise RuntimeError("Ingredients requires an LTX-2.3 22B video model")
+    refs = [str(p) for p in refs if p and os.path.isfile(str(p))]
+    if not refs:
+        raise RuntimeError("Ingredients requires at least one reference image")
+
+    from PIL import Image, ImageOps
+    import math
+
+    resolution = str(params.get("resolution") or "768x448").lower().replace("×", "x")
+    try:
+        width, height = [int(v) for v in resolution.split("x", 1)]
+    except Exception:
+        width, height = 768, 448
+    # LTX's reference Space uses a landscape reference sheet. Keep the sheet
+    # orientation aligned with the requested output while preserving every image.
+    width = max(64, width - width % 32)
+    height = max(64, height - height % 32)
+    images = [Image.open(path).convert("RGB") for path in refs]
+    cols = max(1, math.ceil(math.sqrt(len(images))))
+    rows = max(1, math.ceil(len(images) / cols))
+    gutter = max(4, min(width, height) // 100)
+    cell_w = max(1, (width - gutter * (cols + 1)) // cols)
+    cell_h = max(1, (height - gutter * (rows + 1)) // rows)
+    sheet = Image.new("RGB", (width, height), (0, 0, 0))
+    for index, image in enumerate(images):
+        fitted = ImageOps.contain(image, (cell_w, cell_h), Image.Resampling.LANCZOS)
+        cell = Image.new("RGB", (cell_w, cell_h), (0, 0, 0))
+        cell.paste(fitted, ((cell_w - fitted.width) // 2, (cell_h - fitted.height) // 2))
+        row, col = divmod(index, cols)
+        sheet.paste(cell, (gutter + col * (cell_w + gutter), gutter + row * (cell_h + gutter)))
+
+    uploads_dir = os.path.join(_app_dir, "uploads")
+    os.makedirs(uploads_dir, exist_ok=True)
+    token = uuid.uuid4().hex[:10]
+    sheet_path = os.path.join(uploads_dir, f"ingredients_{token}.png")
+    sheet.save(sheet_path, quality=95)
+    # Ingredients is an IC-LoRA image-reference route, not generic raw-control
+    # video. ltx2.py expands this sheet to the full frame count and injects it
+    # as video conditioning (matching Wan2GP's Ingredients implementation).
+    params["image_refs"] = [sheet_path]
+    params["video_prompt_type"] = "I"
+    params["input_video_strength"] = 1.0
+    if generate_audio:
+        # Empty base mode is LTX-2.3's native text-to-audio route. Preserve
+        # optional normalization/removal flags but discard an inherited
+        # soundtrack/control-video source mode.
+        audio_flags = "".join(ch for ch in str(params.get("audio_prompt_type", "")) if ch in "NV")
+        params["audio_prompt_type"] = audio_flags
+        params["audio_guide"] = None
+    # WanGP treats line breaks as separate sliding-window prompts. Ingredients
+    # needs the sheet description and requested action in the same text prompt,
+    # otherwise the first window is conditioned only by the reference sheet.
+    description_inline = " ".join(str(description or "").split()).rstrip(" .;")
+    action_inline = " ".join(str(params.get("prompt", "") or "").split())
+    if description_inline:
+        params["prompt"] = (
+            f"Reference sheet: {description_inline}. Generated video: {action_inline}"
+        )
+    activated = list(params.get("activated_loras") or [])
+    multipliers = str(params.get("loras_multipliers") or "").split()
+    multipliers += ["1.0"] * max(0, len(activated) - len(multipliers))
+    if INGREDIENTS_LORA_FILENAME not in activated:
+        activated.append(INGREDIENTS_LORA_FILENAME)
+        multipliers.append("1.4")
+    params["activated_loras"] = activated
+    params["loras_multipliers"] = " ".join(multipliers)
+    print(f"[Ingredients] Prepared {len(refs)} references at {width}x{height}; LoRA scale 1.4; prompt audio={'on' if generate_audio else 'unchanged'}")
 
 
 def _ensure_managed_loras_present(activated_loras, model_type, progress=None):
@@ -6914,7 +7058,8 @@ def _ensure_managed_loras_present(activated_loras, model_type, progress=None):
             continue
 
         os.makedirs(target_dir, exist_ok=True)
-        url = f"https://huggingface.co/{spec['repo_id']}/resolve/main/{base}"
+        remote_path = spec.get("remote_path", base)
+        url = f"https://huggingface.co/{spec['repo_id']}/resolve/main/{remote_path}"
         # Unique temp + atomic rename: a partial/failed download can never be
         # mistaken for a valid LoRA, and we don't clobber another writer.
         tmp_path = save_path + f".{uuid.uuid4().hex[:8]}.part"
@@ -9613,6 +9758,15 @@ def _run_generation(job_id: str):
             # and run MMAudio directly (with or without a source video).
             if raw_params.get("sfx_mode"):
                 _run_sfx_generation(job, raw_params, start_time)
+                return
+
+            try:
+                _prepare_multicamera_generation(raw_params)
+                _prepare_ingredients_generation(raw_params)
+            except Exception as e:
+                job["status"] = "failed"
+                job["error"] = str(e)
+                job["message"] = str(e)
                 return
 
             # Safety net for managed auto-download LoRAs (e.g. Edit Anything):

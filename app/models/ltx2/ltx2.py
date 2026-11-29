@@ -476,6 +476,37 @@ def _infer_ic_lora_downscale_factor(loras_selected) -> int | None:
     return unique_factors[0]
 
 
+def _duplicate_ref_image_as_video(ref_image, frame_count: int):
+    """Expand an Ingredients reference sheet across the whole output timeline."""
+    if ref_image is None:
+        return None
+    frame_count = max(1, int(frame_count))
+    if isinstance(ref_image, (list, tuple)):
+        ref_image = ref_image[0] if ref_image else None
+        if ref_image is None:
+            return None
+    if torch.is_tensor(ref_image):
+        image = ref_image.detach()
+        if image.ndim == 3:
+            if image.shape[0] in (1, 3, 4):
+                return image.unsqueeze(1).repeat(1, frame_count, 1, 1)
+            return image.unsqueeze(0).repeat(frame_count, 1, 1, 1)
+        if image.ndim == 4:
+            if image.shape[0] in (1, 3, 4):
+                return image[:, :1].repeat(1, frame_count, 1, 1)
+            if image.shape[-1] in (1, 3, 4):
+                return image[:1].repeat(frame_count, 1, 1, 1)
+        return image
+    import numpy as np
+    from PIL import Image
+    if isinstance(ref_image, str):
+        with Image.open(ref_image) as image:
+            frame = np.array(image.convert("RGB"))
+    else:
+        frame = np.array(ref_image)[..., :3]
+    return np.repeat(frame[None, ...], frame_count, axis=0)
+
+
 def _normalize_outpainting_dims(outpainting_dims) -> list[float] | None:
     if outpainting_dims is None:
         return None
@@ -1224,6 +1255,18 @@ class LTX2:
                         "mask": input_masks2,
                         "start_frame": control_start_frame,
                     }
+
+        # Ingredients IC-LoRA: a reference sheet arrives through image_refs
+        # with video_prompt_type="I". Repeat it for the complete output so the
+        # reference conditioning remains active throughout the clip.
+        if "I" in video_prompt_type and "F" not in video_prompt_type and "K" not in video_prompt_type and input_ref_images:
+            ref_frame_count = self.model_def.get("ltx2_ic_lora_ref_video_frames", frame_num)
+            ref_video = _duplicate_ref_image_as_video(input_ref_images, ref_frame_count)
+            if ref_video is not None:
+                if video_conditioning is None:
+                    video_conditioning = []
+                video_conditioning.append((ref_video, 0, 1.0))
+                print(f"[LTX2] Ingredients reference conditioning: {int(ref_frame_count)} frames")
 
         interrupt_check = lambda: self._interrupt
 
